@@ -80,6 +80,6 @@ The complete monthly release flow acquires frozen sources, builds both datasets,
 python -m scripts.monthly --path data --workers 12
 ```
 
-Remote jobs should keep `--path` on fast local storage and can use `--checkpoint hf://buckets/<namespace>/wiki2dataset` for persistence. Reusable sources and metadata are restored at startup and checkpointed before dataset processing; generated dataset files are published rather than duplicated in the checkpoint bucket.
+Remote jobs should keep `--path` on fast local storage and can use `--checkpoint hf://buckets/<namespace>/wiki2dataset` for persistence. Reusable sources and metadata are restored at startup and checkpointed before dataset processing; generated dataset files are published rather than duplicated in the checkpoint bucket. Completed published releases remove the checkpointed wiki directories.
 
 Set `limit=10_000` for the default-skipped local integration test. Generated datasets belong in an ignored data directory rather than this source repository.

@@ -1,7 +1,7 @@
 import json, os
 from pathlib import Path
 
-from huggingface_hub import HfApi, sync_bucket
+from huggingface_hub import HfApi, HfFileSystem, sync_bucket
 from huggingface_hub.utils import disable_progress_bars
 
 from .hf import build_hf_dataset
@@ -61,4 +61,7 @@ def release_wiki(path="data", wiki="enwiki", workers=12, upload=True, checkpoint
 def monthly_release(path="data", workers=12, upload=True, wikis=("simplewiki", "enwiki"), checkpoint=None):
     "Build and publish each monthly Wikipedia dataset."
     sync_checkpoint(path, checkpoint, restore=True)
-    return {wiki:release_wiki(path, wiki, workers, upload, checkpoint) for wiki in wikis}
+    results = {wiki:release_wiki(path, wiki, workers, upload, checkpoint) for wiki in wikis}
+    if upload and checkpoint:
+        for wiki in wikis: HfFileSystem().rm(f"{checkpoint.rstrip('/')}/{wiki}", recursive=True)
+    return results
