@@ -1,8 +1,6 @@
 use mdhtml::Document;
-use std::mem;
 mod cleanup;
-#[cfg(feature = "python")]
-mod python;
+#[cfg(feature = "python")] mod python;
 mod roles;
 mod stages;
 
@@ -13,31 +11,32 @@ pub use stages::{Article, BuildSummary, Chunk, OperationCount, cache_page_props,
 #[derive(Clone, Debug, PartialEq)]
 pub struct Converted { pub md: String, pub warnings: Vec<String> }
 
-pub(crate) struct ConvertedDocument { pub document: Document, pub warnings: Vec<String> }
-
-pub(crate) fn convert_document(source: &str, templates: &dyn TemplateLookup) -> Option<ConvertedDocument> {
+pub(crate) fn convert_document(source: &str, templates: &dyn TemplateLookup) -> Option<Document> {
     let mut document = mdhtml::parse_wikitext(source);
-    let warnings = mem::take(&mut document.diagnostics).into_iter().map(|diagnostic| diagnostic.to_string()).collect();
-    clean(&mut document, templates).then_some(ConvertedDocument { document, warnings })
+    clean(&mut document, templates).then_some(document)
 }
 
-#[cfg(feature = "python")]
-pub(crate) fn convert_article(source: &str, templates: &dyn TemplateLookup, target_words: usize) -> Option<(Converted, Vec<mdhtml::MdChunkRange>)> {
-    let converted = convert_document(source, templates)?;
-    let (md, chunks) = mdhtml::document_chunk_ranges_structural(&converted.document, target_words);
-    let result = Converted { md, warnings: converted.warnings };
-    Some((result, chunks))
+pub(crate) fn render_article(document: Document, target_words: Option<usize>) -> (Converted, Vec<mdhtml::MdChunkRange>) {
+    let (md, ranges) = match target_words {
+        Some(n) => mdhtml::document_chunk_ranges_structural(&document, n), None => (mdhtml::render_gfm(&document), Vec::new())
+    };
+    let warnings = document.diagnostics.iter().map(ToString::to_string).collect();
+    (Converted { md, warnings }, ranges)
 }
 
-pub(crate) fn title_prefix(title: &str) -> String {
+pub(crate) fn article_ranges(title: &str, ranges: Vec<mdhtml::MdChunkRange>) -> impl Iterator<Item = mdhtml::MdChunkRange> {
     let document = Document {
         blocks: vec![mdhtml::Block::Heading { level: 1, attrs: mdhtml::Attr::default(), children: vec![mdhtml::Inline::Text(title.into())], number: None }],
         ..Document::default() };
-    mdhtml::render_md(&document)
+    let heading = mdhtml::render_gfm(&document) + "\n";
+    ranges.into_iter().enumerate().map(move |(i, mut chunk)| {
+        if i == 0 { chunk.start = mdhtml::ChunkStart::Heading(1); }
+        chunk.prefix = format!("{heading}{}", chunk.prefix);
+        chunk
+    })
 }
 
 /// Convert and fully clean one article; short/non-content articles return None.
 pub fn convert_wikitext(source: &str, templates: &dyn TemplateLookup) -> Option<Converted> {
-    let converted = convert_document(source, templates)?;
-    Some(Converted { md: mdhtml::render_md(&converted.document), warnings: converted.warnings })
+    convert_document(source, templates).map(|doc| render_article(doc, None).0)
 }

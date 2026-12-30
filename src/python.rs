@@ -1,5 +1,5 @@
-use crate::{BuildSummary, TemplateRoles, cache_page_props, convert_article, convert_wikitext, dataset, stage1, stage2, title_prefix};
-use pyo3::exceptions::PyRuntimeError;
+use crate::{BuildSummary, TemplateRoles, article_ranges, cache_page_props, convert_document, convert_wikitext, dataset, render_article, stage1, stage2};
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedStr;
 use rayon::prelude::*;
@@ -37,20 +37,19 @@ impl WikiConverter {
 
     #[pyo3(signature = (pages, target_words=700))]
     fn wiki2dataset_batch(
-        &self, py: Python<'_>, pages: Vec<(PyBackedStr, PyBackedStr)>, target_words: usize) -> Vec<(Option<String>, Vec<String>, Vec<(String, String)>)> {
-        py.detach(move || {
-            pages.par_iter().map(|(title, source)| match convert_article(source, &self.templates, target_words) {
-                Some((converted, chunks)) => {
-                    let title_md = title_prefix(title);
-                    let chunks = chunks.into_iter().enumerate().map(|(i, chunk)| {
-                        let md = format!("{title_md}{}{}", chunk.prefix, &converted.md[chunk.range]);
-                        (md, if i == 0 { "h1".into() } else { chunk.start.as_str() })
-                    }).collect();
+        &self, py: Python<'_>, pages: Vec<(PyBackedStr, PyBackedStr)>, target_words: usize
+    ) -> PyResult<Vec<(Option<String>, Vec<String>, Vec<(String, String)>)>> {
+        if target_words == 0 { return Err(PyValueError::new_err("target_words must be positive")); }
+        Ok(py.detach(move || {
+            pages.par_iter().map(|(title, source)| match convert_document(source, &self.templates) {
+                Some(document) => {
+                    let (converted, chunks) = render_article(document, Some(target_words));
+                    let chunks = article_ranges(title, chunks).map(|chunk| (chunk.prefix + &converted.md[chunk.range], chunk.start.as_str())).collect();
                     (Some(converted.md), converted.warnings, chunks)
                 }
                 None => (None, Vec::new(), Vec::new()),
             }).collect()
-        })
+        }))
     }
 }
 

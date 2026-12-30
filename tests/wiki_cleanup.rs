@@ -12,13 +12,13 @@ fn cleaned(source: &str, lookup: &dyn TemplateLookup) -> String {
 #[test]
 fn content_and_section_rules() {
     let source = format!(
-        "{{{{sfn|lead}}}}\n{LONG} [[Page|''linked'']] [[File:x.png]] {{{{sfn|note}}}} {{{{unknown|kept}}}}\n\n== References ==\nremove\n\n== History ==\nkeep"
+        "{{{{sfn|lead}}}}\n{LONG} [[Page|''linked'']] [[File:x.png]] {{{{sfn|note}}}} {{{{unknown|kept}}}}\n\n[[File:y.png]]\n\n== Notes and references ==\nremove\n\n== Natural resources ==\ntimber\n\n== Further   Reading ==\nremove\n\n== Banknotes ==\ncurrency\n\n== References and notes ==\nremove"
     );
     let html = cleaned(&source, &());
     assert!(html.starts_with(&format!("<p>{LONG}")), "{html}");
     assert!(html.contains("<em>linked</em>") && !html.contains("<a "));
     assert!(!html.contains("<img") && !html.contains("data-name=\"sfn\""));
-    assert!(html.contains("data-name=\"unknown\"") && !html.contains("remove") && html.contains("keep"));
+    assert!(html.contains("data-name=\"unknown\"") && !html.contains("remove") && html.contains("timber") && html.contains("currency"));
 }
 
 #[test]
@@ -33,6 +33,9 @@ fn value_and_presentational_templates() {
     assert!(html.contains("0.032 <em>Pa</em>") && !html.contains("data-name=\"nowrap\""), "{html}");
     assert!(html.contains("French French French No Confirmed NASA"), "{html}");
     assert!(!["left", "center", "right", "abbr"].iter().any(|name| html.contains(&format!("data-name=\"{name}\""))), "{html}");
+    let math = "{{#tag:math|f''(x)=g''(x)}} {{#tag:math|x={{nowrap|b}}}} {{#tag:math|y={{Unknown|beta}}}}";
+    let html = cleaned(&format!("{LONG} {math}"), &Lookup);
+    assert!(html.contains("f''(x)=g''(x)") && html.contains("x=b") && html.contains("Unknown"), "{html}");
 }
 
 #[test]
@@ -91,6 +94,6 @@ fn raw_islands_are_preserved_and_short_pages_are_rejected() {
 fn documents_emptied_by_cleanup_are_rejected() {
     struct Drop;
     impl TemplateLookup for Drop { fn template(&self, name: &str) -> TemplateInfo { TemplateInfo { name: name.into(), action: TemplateAction::Drop } } }
-    let mut document = parse_wikitext("{{discard|This template argument contains enough prose to pass the initial article length filter before cleanup.}}");
-    assert!(!clean(&mut document, &Drop));
+    let source = "{{discard|This template argument contains enough prose to pass the initial article length filter before cleanup.}}";
+    for prefix in ["", "* ", "** "] { assert!(!clean(&mut parse_wikitext(&format!("{prefix}{source}")), &Drop), "{prefix}"); }
 }

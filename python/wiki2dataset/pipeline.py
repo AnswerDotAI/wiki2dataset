@@ -39,12 +39,12 @@ def _summary(result, chunks=True):
 
 
 def build_articles(xml, dest, metadata, min_bytes=250, limit=None):
-    "Convert and clean eligible articles to unchunked `md` JSONL."
+    "Write eligible articles to JSONL with GitHub Markdown in each `md` field."
     return _summary(_build_stage1(xml, dest, metadata, min_bytes, limit), chunks=False)
 
 
 def build_chunks(src, dest, target_words=700, batch_size=128):
-    "Chunk persisted Stage 1 `md`, parsing each document once."
+    "Index the stored GitHub Markdown by UTF-8 byte range with dollar math enabled."
     return build_stage2(src, dest, target_words, batch_size)
 
 

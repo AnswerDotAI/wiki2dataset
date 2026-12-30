@@ -72,9 +72,9 @@ configs:
   data_files: data/chunks/*.parquet
 ---
 
-# {name} as clean md
+# {name} in GitHub Markdown
 
-This dataset is a cleaned, structurally faithful approximation of the {name} article corpus in Answer.AI's canonical `md` dialect. It was produced from the Wikimedia dump dated **{dump_date}** by [Answer.AI's wiki2dataset pipeline]({SOURCE_REPO}).
+This dataset contains cleaned {name} articles in GitHub Markdown. It was produced from the Wikimedia dump dated **{dump_date}** by [Answer.AI's wiki2dataset pipeline]({SOURCE_REPO}).
 
 It is designed for language-model training and for agent/RAG systems. The `articles` configuration provides complete documents for continued pretraining, corpus analysis, rechunking, and task-specific dataset creation. The `chunks` configuration provides section-aware retrieval units without duplicating article text: every chunk is a UTF-8 byte range into an article plus a small Markdown heading prefix. This keeps the corpus compact while preserving useful article and section breadcrumbs.
 
@@ -104,7 +104,7 @@ text = materialize(articles[chunk["article_id"]], chunk)
 
 ## Processing
 
-Redirects, disambiguation pages, and very short pages are excluded. References, footnotes, navigation boxes, sidebars, maintenance notices, citations, and other non-article material are removed. Links, lists, tables, math, and common templates are converted to `md`; other templates are retained in a readable form where possible.
+Redirects, disambiguation pages, and very short pages are excluded. References, footnotes, navigation boxes, sidebars, maintenance notices, citations, and other non-article material are removed. The converter writes links, lists, tables, math and common templates as GitHub Markdown. Unresolved operations appear as literal code.
 
 Chunks target about {stats['target_words']} words and prefer section boundaries. Each chunk stores byte offsets into its article plus the headings needed to identify its section.
 
