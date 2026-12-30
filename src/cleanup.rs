@@ -4,8 +4,10 @@ use mdhtml::{Attr, Block, DefinitionItem, Document, Inline, Operation, TableEntr
 use std::collections::HashMap;
 use std::mem;
 
-const SECTIONS: [&str; 10] =
-    ["references", "further reading", "external links", "see also", "sources", "citations", "bibliography", "notes", "works cited", "related pages"];
+const SECTIONS: [&str; 13] = [
+    "references", "further reading", "external links", "see also", "sources", "citations", "bibliography", "notes", "works cited", "related pages",
+    "notes and references", "references and notes", "other websites",
+];
 const DROP_TEMPLATES: [&str; 38] = [
     "sfn", "sfnm", "efn", "rp", "bots", "representative", "cn", "cite", "clear", "citation needed", "good article", "primary inline", "cite journal",
     "cite web", "cite book", "short description", "birth date", "death date", "pp-semi", "toc limit", "stack end", "cs1 config", "infobox", "infobox grapheme",
@@ -31,7 +33,7 @@ impl TemplateLookup for () {
 struct Args<'a> { positional: Vec<Option<&'a [Inline]>>, named: HashMap<String, &'a [Inline]> }
 
 pub(crate) fn inline_content(blocks: &[Block]) -> Option<&[Inline]> {
-    match blocks { [] => Some(&[]), [Block::Paragraph { children, .. }] => Some(children), _ => None }
+    match blocks { [] => Some(&[]), [Block::Plain { children } | Block::Paragraph { children, .. }] => Some(children), _ => None }
 }
 
 fn args(operation: &Operation) -> Option<Args<'_>> {
@@ -59,14 +61,12 @@ fn plain(items: &[Inline]) -> String {
 fn plain_into(items: &[Inline], out: &mut String) {
     for item in items {
         match item {
-            Inline::Text(text) | Inline::Html(text) => out.push_str(text), Inline::SoftBreak | Inline::HardBreak => out.push(' '), Inline::Emph { children, .. }
-            | Inline::Strong { children, .. } | Inline::Strike { children, .. } | Inline::Highlight { children, .. } | Inline::Link { children, .. }
-            | Inline::Superscript { children, .. } | Inline::Subscript { children, .. } | Inline::Element { children, .. }
-            | Inline::Span { children, .. } => plain_into(children, out),
+            Inline::Text(text) | Inline::Html(text) => out.push_str(text), Inline::SoftBreak | Inline::HardBreak => out.push(' '),
             Inline::Code { text, .. } | Inline::Raw { text, .. } | Inline::Math { tex: text, .. } => out.push_str(text),
             Inline::Image { alt, .. } => out.push_str(alt),
             Inline::Operation(operation) => { for arg in &operation.args { plain_into(inline_content(&arg.content).unwrap_or(&[]), out) } }
-            Inline::Reference { .. } => out.push_str(&mdhtml::plain(std::slice::from_ref(item))), Inline::FootnoteRef { .. } => {}
+            Inline::Reference { .. } => out.push_str(&mdhtml::plain(std::slice::from_ref(item))),
+            _ => { if let Some(children) = item.children() { plain_into(children, out); } }
         }
     }
 }
@@ -87,7 +87,7 @@ fn number(value: &str) -> bool {
 
 fn text(value: impl Into<String>) -> Vec<Inline> { vec![Inline::Text(value.into())] }
 
-fn math(tex: impl Into<String>) -> Vec<Inline> { vec![Inline::Math { attrs: Attr::default(), display: false, tex: tex.into() }] }
+fn math(tex: impl Into<String>) -> Vec<Inline> { vec![Inline::Math { attrs: Attr::default(), tex: tex.into() }] }
 
 fn unit(args: &Args<'_>) -> Option<String> {
     if args.named.contains_key("u") && args.named.contains_key("ul") || args.named.contains_key("up") && args.named.contains_key("upl") { return None; }
@@ -163,11 +163,11 @@ fn tag(args: &Args<'_>) -> Option<Vec<Inline>> {
     let name = values.first()?.to_lowercase();
     match name.trim() {
         "ref" | "references" => Some(Vec::new()),
-        "math" if values.len() == 2 && only_named(args, &["display"]) => Some(vec![Inline::Math {
-            attrs: Attr::default(),
-            display: named(args, "display").is_some_and(|x| x.eq_ignore_ascii_case("block")),
-            tex: values[1].clone(),
-        }]),
+        "math" if values.len() == 2 && only_named(args, &["display"]) => {
+            if !args.positional[1]?.iter().all(|i| matches!(i, Inline::Text(_) | Inline::Math { .. })) { return None; }
+            let display = named(args, "display").is_some_and(|x| x.eq_ignore_ascii_case("block"));
+            Some(math(if display { format!("\\displaystyle {}", values[1]) } else { values[1].clone() }))
+        }
         "span" if args.positional.len() == 2 => Some(args.positional[1].unwrap_or_default().to_vec()),
         _ => None,
     }
@@ -229,17 +229,9 @@ fn clean_inlines(items: &mut Vec<Inline>, lookup: &dyn TemplateLookup) {
             out.extend(self::operation(operation, lookup));
             continue;
         }
+        if let Some(children) = item.children_mut() { clean_inlines(children, lookup); }
         match &mut item {
-            Inline::Emph { children, .. }
-            | Inline::Strong { children, .. }
-            | Inline::Strike { children, .. }
-            | Inline::Highlight { children, .. }
-            | Inline::Superscript { children, .. }
-            | Inline::Subscript { children, .. }
-            | Inline::Element { children, .. }
-            | Inline::Span { children, .. } => clean_inlines(children, lookup),
             Inline::Link { attrs, children, url, .. } => {
-                clean_inlines(children, lookup);
                 if attrs.pairs.iter().any(|(name, _)| name == "data-mediawiki-category") { continue; }
                 if url.starts_with("./") || url.starts_with('#') { out.append(children); continue; }
             }
@@ -256,16 +248,20 @@ fn clean_inlines(items: &mut Vec<Inline>, lookup: &dyn TemplateLookup) {
 }
 
 fn clean_inline_content(blocks: &mut [Block], lookup: &dyn TemplateLookup) {
-    for block in blocks { if let Block::Paragraph { children, .. } = block { clean_inlines(children, lookup) } }
+    for block in blocks { if let Block::Plain { children } | Block::Paragraph { children, .. } = block { clean_inlines(children, lookup) } }
 }
 
-fn clean_blocks(blocks: &mut Vec<Block>, lookup: &dyn TemplateLookup) {
-    let mut out = Vec::with_capacity(blocks.len());
-    for mut block in mem::take(blocks) {
-        match &mut block {
-            Block::Paragraph { children, .. } | Block::Heading { children, .. } => clean_inlines(children, lookup),
-            Block::BlockQuote { children, .. } | Block::Div { children, .. } => clean_blocks(children, lookup),
-            Block::List { items, .. } => { for item in items { clean_blocks(&mut item.blocks, lookup) } }
+fn clean_blocks(blocks: &mut Vec<Block>, lookup: &dyn TemplateLookup) -> bool {
+    blocks.retain_mut(|block| {
+        match block {
+            Block::Plain { children } | Block::Paragraph { children, .. } => {
+                clean_inlines(children, lookup);
+                let text = plain(children);
+                return !text.trim().is_empty() && !is_noise(&text);
+            }
+            Block::Heading { children, .. } => clean_inlines(children, lookup),
+            Block::BlockQuote { children, .. } | Block::Div { children, .. } => return clean_blocks(children, lookup),
+            Block::List { items, .. } => { items.retain_mut(|item| clean_blocks(&mut item.blocks, lookup)); return !items.is_empty(); }
             Block::DefinitionList { items, .. } => {
                 for DefinitionItem { terms, definitions } in items {
                     for term in terms { clean_inlines(&mut term.inlines, lookup) }
@@ -285,13 +281,12 @@ fn clean_blocks(blocks: &mut Vec<Block>, lookup: &dyn TemplateLookup) {
                     }
                 }
             }
-            Block::Figure { .. } => continue,
+            Block::Figure { .. } => return false,
             _ => {}
         }
-        let keep = match &block { Block::Paragraph { children, .. } => { let text = plain(children); !text.trim().is_empty() && !is_noise(&text) } _ => true };
-        if keep { out.push(block) }
-    }
-    *blocks = out;
+        true
+    });
+    !blocks.is_empty()
 }
 
 fn is_noise(text: &str) -> bool {
@@ -306,7 +301,7 @@ fn paragraph_chars(blocks: &[Block]) -> usize {
     let mut count = 0;
     for block in blocks {
         count += match block {
-            Block::Paragraph { children, .. } => plain(children).chars().take(60).count(),
+            Block::Plain { children } | Block::Paragraph { children, .. } => plain(children).chars().take(60).count(),
             Block::BlockQuote { children, .. } | Block::Div { children, .. } => paragraph_chars(children),
             Block::List { items, .. } => items.iter().map(|item| paragraph_chars(&item.blocks)).sum(), _ => 0
         };
@@ -316,18 +311,14 @@ fn paragraph_chars(blocks: &[Block]) -> usize {
 }
 
 fn drop_sections(blocks: &mut Vec<Block>) {
-    let mut out = Vec::with_capacity(blocks.len());
     let mut skipping = None;
-    for block in mem::take(blocks) {
-        let heading = match &block { Block::Heading { level, children, .. } => Some((*level, plain(children).to_lowercase())), _ => None };
-        if heading.as_ref().is_some_and(|(level, text)| *level <= 2 && SECTIONS.iter().any(|name| text.contains(name))) {
-            skipping = heading.map(|(level, _)| level);
-        } else if skipping.is_some_and(|stop| heading.as_ref().is_none_or(|(level, _)| *level > stop)) { } else {
-            skipping = None;
-            out.push(block);
+    blocks.retain(|block| {
+        if let Block::Heading { level, children, .. } = block && *level <= skipping.unwrap_or(2) {
+            let name = plain(children).split_whitespace().collect::<Vec<_>>().join(" ");
+            skipping = SECTIONS.iter().any(|s| name.eq_ignore_ascii_case(s)).then_some(*level);
         }
-    }
-    *blocks = out;
+        skipping.is_none()
+    });
 }
 
 /// Apply the complete article-content cleanup. Returns false for short pages.

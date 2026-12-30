@@ -15,8 +15,8 @@ enum Command {
         articles: PathBuf, chunks: PathBuf, #[arg(long, default_value_t = 700)] target_words: usize, #[arg(long, default_value_t = 128)] batch_size: usize
     },
     Dataset {
-        xml: PathBuf, articles: PathBuf, chunks: PathBuf, #[arg(long)] metadata: PathBuf, #[arg(long, default_value_t = 250)] min_bytes: usize, #[arg(long)]
-        limit: Option<usize>, #[arg(long, default_value_t = 700)] target_words: usize
+        xml: PathBuf, articles: PathBuf, chunks: PathBuf, #[arg(long)] metadata: PathBuf, #[arg(long, default_value_t = 250)] min_bytes: usize,
+        #[arg(long)] limit: Option<usize>, #[arg(long, default_value_t = 700)] target_words: usize
     },
 }
 

@@ -1,4 +1,4 @@
-use crate::{TemplateRoles, convert_document, title_prefix};
+use crate::{TemplateRoles, article_ranges, convert_document, render_article};
 use anyhow::{Context, Result, ensure};
 use fbz::{DecodeOptions, Reader as FbzReader};
 use mdhtml::{Block, Document, Inline, Operation, TableEntry};
@@ -42,36 +42,57 @@ const OK_OPERATIONS: [(&str, &str); 1] = [("mediawiki:function", "expr")];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Field { None, Title, Namespace, PageId, RevisionId, Timestamp, Wikitext }
 
-struct Pages { reader: Reader<Box<dyn BufRead>>, buffer: Vec<u8>, page: Option<Page>, field: Field, text: String, revision: bool }
+struct Pages { reader: Reader<Box<dyn BufRead>>, buffer: Vec<u8> }
 
 impl Pages {
     fn open(path: &Path) -> Result<Self> {
         let input: Box<dyn BufRead> = Box::new(BufReader::new(open_input(path)?));
         let mut reader = Reader::from_reader(input);
-        reader.config_mut().trim_text(false);
-        Ok(Self { reader, buffer: Vec::new(), page: None, field: Field::None, text: String::new(), revision: false })
+        reader.config_mut().expand_empty_elements = true;
+        Ok(Self { reader, buffer: Vec::new() })
     }
 
-    fn start(&mut self, name: &[u8], empty: bool) {
-        self.field = match name {
-            b"page" => { self.page = Some(Page::default()); Field::None } b"revision" => { self.revision = true; Field::None }
-            b"redirect" => { if let Some(page) = &mut self.page { page.redirect = true } Field::None } b"title" if !self.revision => Field::Title,
-            b"ns" if !self.revision => Field::Namespace, b"id" if self.revision => Field::RevisionId, b"id" => Field::PageId,
-            b"timestamp" if self.revision => Field::Timestamp, b"text" if self.revision => Field::Wikitext, _ => Field::None
-        };
-        self.text.clear();
-        if empty { self.finish_field() }
-    }
-
-    fn finish_field(&mut self) {
-        let Some(page) = &mut self.page else { self.field = Field::None; return; };
-        match self.field {
-            Field::Title => page.title = mem::take(&mut self.text), Field::Namespace => page.namespace = self.text.parse().unwrap_or(-1),
-            Field::PageId => page.page_id = self.text.parse().unwrap_or(0), Field::RevisionId => page.revision_id = self.text.parse().ok(),
-            Field::Timestamp => page.timestamp = Some(mem::take(&mut self.text)), Field::Wikitext => page.wikitext = mem::take(&mut self.text),
-            Field::None => {}
+    fn read_page(&mut self) -> Result<Option<Page>> {
+        let mut page = Page::default();
+        let mut field = Field::None;
+        let mut text = String::new();
+        let mut revision_depth = 0usize;
+        loop {
+            self.buffer.clear();
+            match self.reader.read_event_into(&mut self.buffer)? {
+                Event::Start(event) => {
+                    let name = event.local_name();
+                    field = match (revision_depth, name.as_ref()) {
+                        (_, b"page") => { page = Page::default(); Field::None } (0, b"redirect") => { page.redirect = true; Field::None }
+                        (0, b"title") => Field::Title, (0, b"ns") => Field::Namespace, (0, b"id") => Field::PageId, (1, b"id") => Field::RevisionId,
+                        (1, b"timestamp") => Field::Timestamp, (1.., b"text") => Field::Wikitext, _ => Field::None
+                    };
+                    text.clear();
+                    if name.as_ref() == b"revision" || revision_depth > 0 { revision_depth += 1; }
+                }
+                Event::Text(event) if field != Field::None => text.push_str(&event.xml_content()?),
+                Event::CData(event) if field != Field::None => text.push_str(&event.xml_content()?),
+                Event::GeneralRef(event) if field != Field::None => {
+                    if let Some(ch) = event.resolve_char_ref()? { text.push(ch); } else {
+                        let name = event.decode()?;
+                        text.push_str(escape::resolve_xml_entity(&name).with_context(|| format!("unknown XML entity &{name};"))?);
+                    }
+                }
+                Event::End(event) => {
+                    if event.local_name().as_ref() == b"page" { return Ok(Some(page)); }
+                    revision_depth = revision_depth.saturating_sub(1);
+                    match field {
+                        Field::Title => page.title = mem::take(&mut text), Field::Namespace => page.namespace = text.parse().unwrap_or(-1),
+                        Field::PageId => page.page_id = text.parse().unwrap_or(0), Field::RevisionId => page.revision_id = text.parse().ok(),
+                        Field::Timestamp => page.timestamp = Some(mem::take(&mut text)), Field::Wikitext => page.wikitext = mem::take(&mut text),
+                        Field::None => {}
+                    }
+                    field = Field::None;
+                }
+                Event::Eof => return Ok(None),
+                _ => {}
+            }
         }
-        self.field = Field::None;
     }
 }
 
@@ -87,52 +108,7 @@ fn open_input(path: &Path) -> Result<Box<dyn Read>> {
 
 impl Iterator for Pages {
     type Item = Result<Page>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            match self.reader.read_event_into(&mut self.buffer) {
-                Ok(Event::Start(event)) => {
-                    let name = event.local_name().as_ref().to_vec();
-                    self.start(&name, false);
-                }
-                Ok(Event::Empty(event)) => {
-                    let name = event.local_name().as_ref().to_vec();
-                    self.start(&name, true);
-                }
-                Ok(Event::Text(event)) if self.field != Field::None => match event.xml_content() {
-                    Ok(text) => match escape::unescape(&text) { Ok(text) => self.text.push_str(&text), Err(error) => return Some(Err(error.into())) },
-                    Err(error) => return Some(Err(error.into())),
-                },
-                Ok(Event::CData(event)) if self.field != Field::None => match event.xml_content() {
-                    Ok(text) => self.text.push_str(&text), Err(error) => return Some(Err(error.into()))
-                },
-                Ok(Event::GeneralRef(event)) if self.field != Field::None => match event.decode() {
-                    Ok(reference) => {
-                        let value = if let Some(hex) = reference.strip_prefix("#x").or_else(|| reference.strip_prefix("#X")) {
-                            u32::from_str_radix(hex, 16).ok().and_then(char::from_u32).map(|x| x.to_string())
-                        } else if let Some(decimal) = reference.strip_prefix('#') {
-                            decimal.parse().ok().and_then(char::from_u32).map(|x| x.to_string())
-                        } else { escape::resolve_xml_entity(&reference).map(str::to_string) };
-                        match value {
-                            Some(value) => self.text.push_str(&value), None => { return Some(Err(anyhow::anyhow!("unknown XML entity &{reference};"))); }
-                        }
-                    }
-                    Err(error) => return Some(Err(error.into())),
-                },
-                Ok(Event::End(event)) => {
-                    let name = event.local_name();
-                    if matches!(name.as_ref(), b"title" | b"ns" | b"id" | b"timestamp" | b"text") {
-                        self.finish_field();
-                    } else if name.as_ref() == b"revision" { self.revision = false; }
-                    else if name.as_ref() == b"page" { self.buffer.clear(); return self.page.take().map(Ok); }
-                }
-                Ok(Event::Eof) => return None,
-                Err(error) => return Some(Err(error.into())),
-                _ => {}
-            }
-            self.buffer.clear();
-        }
-    }
+    fn next(&mut self) -> Option<Self::Item> { self.read_page().transpose() }
 }
 
 fn find(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
@@ -188,44 +164,10 @@ fn atomic(path: &Path) -> Result<NamedTempFile> {
     NamedTempFile::new_in(parent).map_err(Into::into)
 }
 
-fn process_pages(
-    xml: &Path, metadata: &Path, min_bytes: usize, limit: Option<usize>, batch_size: usize, mut process: impl FnMut(Vec<Page>, usize) -> Result<usize>
-) -> Result<usize> {
-    ensure!(batch_size > 0, "batch_size must be positive");
-    let disambiguation = disambiguation_ids(metadata)?;
-    let mut count = 0;
-    let mut batch = Vec::with_capacity(batch_size);
-    let started = Instant::now();
-    let mut reported = Instant::now();
-    for page in Pages::open(xml)? {
-        let page = page?;
-        if page.namespace != 0 || page.redirect || disambiguation.contains(&page.page_id) || page.wikitext.len() < min_bytes { continue; }
-        batch.push(page);
-        if batch.len() == batch_size {
-            count += process(mem::take(&mut batch), limit.map_or(usize::MAX, |limit| limit.saturating_sub(count)))?;
-            if reported.elapsed() >= Duration::from_secs(30) {
-                eprintln!("Processed {count} articles ({:.0}/s)", count as f64 / started.elapsed().as_secs_f64());
-                reported = Instant::now();
-            }
-            if limit == Some(count) {
-                eprintln!("Processed {count} articles in {:.1}s ({:.0}/s)", started.elapsed().as_secs_f64(), count as f64 / started.elapsed().as_secs_f64());
-                return Ok(count);
-            }
-        }
-    }
-    if !batch.is_empty() && limit != Some(count) { count += process(batch, limit.map_or(usize::MAX, |limit| limit.saturating_sub(count)))?; }
-    eprintln!("Processed {count} articles in {:.1}s ({:.0}/s)", started.elapsed().as_secs_f64(), count as f64 / started.elapsed().as_secs_f64());
-    Ok(count)
-}
-
 fn audit_inlines(items: &[Inline], templates: &TemplateRoles, out: &mut Vec<(String, String)>) {
     for item in items {
-        match item {
-            Inline::Emph { children, .. } | Inline::Strong { children, .. } | Inline::Strike { children, .. } | Inline::Highlight { children, .. }
-            | Inline::Link { children, .. } | Inline::Superscript { children, .. } | Inline::Subscript { children, .. } | Inline::Element { children, .. }
-            | Inline::Span { children, .. } => audit_inlines(children, templates, out),
-            Inline::Operation(operation) => audit_operation(operation, templates, out), _ => {}
-        }
+        if let Inline::Operation(operation) = item { audit_operation(operation, templates, out); }
+        else if let Some(children) = item.children() { audit_inlines(children, templates, out); }
     }
 }
 
@@ -257,7 +199,7 @@ fn operation_key(operation: &Operation, templates: &TemplateRoles) -> Option<(St
 fn audit_blocks(blocks: &[Block], templates: &TemplateRoles, out: &mut Vec<(String, String)>) {
     for block in blocks {
         match block {
-            Block::Paragraph { children, .. } | Block::Heading { children, .. } => audit_inlines(children, templates, out),
+            Block::Plain { children } | Block::Paragraph { children, .. } | Block::Heading { children, .. } => audit_inlines(children, templates, out),
             Block::BlockQuote { children, .. } | Block::Div { children, .. } => audit_blocks(children, templates, out),
             Block::List { items, .. } => { for item in items { audit_blocks(&item.blocks, templates, out) } }
             Block::DefinitionList { items, .. } => {
@@ -299,85 +241,31 @@ fn summary(articles: usize, chunks: usize, page_counts: HashMap<(String, String)
     BuildSummary { articles, chunks, remaining_operations }
 }
 
-struct ConvertedPage { article: Article, operations: Vec<(String, String)> }
-
-fn convert_page(page: Page, templates: &TemplateRoles) -> Option<ConvertedPage> {
-    let converted = convert_document(&page.wikitext, templates)?;
-    let operations = audit(&converted.document, templates);
-    Some(ConvertedPage { article: Article { article_id: 0, page_id: page.page_id, revision_id: page.revision_id, title: page.title, timestamp: page.timestamp,
-            md: mdhtml::render_md(&converted.document), warnings: converted.warnings }, operations })
-}
-
-fn convert_pages(pages: Vec<Page>, templates: &TemplateRoles) -> Vec<ConvertedPage> {
-    pages.into_par_iter().filter_map(|page| convert_page(page, templates)).collect()
-}
-
-fn write_articles(out: &mut impl Write, articles: &[Article]) -> Result<()> {
-    for article in articles {
-        serde_json::to_writer(&mut *out, article)?;
-        out.write_all(b"\n")?;
-    }
-    Ok(())
-}
-
 pub fn stage1(xml: impl AsRef<Path>, dest: impl AsRef<Path>, metadata: impl AsRef<Path>, min_bytes: usize, limit: Option<usize>) -> Result<BuildSummary> {
-    let templates = TemplateRoles::open(&metadata)?;
-    let mut tmp = atomic(dest.as_ref())?;
-    let mut page_counts = HashMap::new();
-    let count = {
-        let mut out = BufWriter::new(tmp.as_file_mut());
-        let mut next_article_id = 0;
-        let count = process_pages(xml.as_ref(), metadata.as_ref(), min_bytes, limit, 256, |pages, remaining| {
-            let mut converted = convert_pages(pages, &templates);
-            converted.truncate(remaining);
-            for item in &mut converted {
-                item.article.article_id = next_article_id;
-                next_article_id += 1;
-                for key in item.operations.drain(..) { *page_counts.entry(key).or_insert(0) += 1; }
-            }
-            let articles: Vec<_> = converted.into_iter().map(|item| item.article).collect();
-            write_articles(&mut out, &articles)?;
-            Ok(articles.len())
-        })?;
-        out.flush()?;
-        count
-    };
-    tmp.persist(dest.as_ref()).map_err(|error| error.error)?;
-    Ok(summary(count, 0, page_counts))
+    build(xml.as_ref(), dest.as_ref(), metadata.as_ref(), min_bytes, limit, None)
 }
 
-fn chunks(article: &Article, target_words: usize) -> Vec<Chunk> {
-    let document = mdhtml::parse(&article.md, &mdhtml::Options::default());
-    let (source, chunks) = mdhtml::document_chunk_ranges_structural(&document, target_words);
-    assert_eq!(source, article.md, "Stage 1 md must be canonical");
-    let title = title_prefix(&article.title);
-    chunks.into_iter().enumerate().map(|(chunk_id, chunk)| {
-        let prefix_md = format!("{title}{}", chunk.prefix);
-        let word_count = prefix_md.split_whitespace().count() + source[chunk.range.clone()].split_whitespace().count();
-        Chunk { article_id: article.article_id, chunk_id, start_byte: chunk.range.start, byte_len: chunk.range.len(), prefix_md,
-            start_kind: if chunk_id == 0 { "h1".into() } else { chunk.start.as_str() }, word_count }
-    }).collect()
+fn chunks(article: &Article, ranges: Vec<mdhtml::MdChunkRange>) -> impl Iterator<Item = Chunk> {
+    article_ranges(&article.title, ranges).enumerate().map(move |(chunk_id, chunk)| {
+        let word_count = chunk.prefix.split_whitespace().count() + article.md[chunk.range.clone()].split_whitespace().count();
+        Chunk { article_id: article.article_id, chunk_id, start_byte: chunk.range.start, byte_len: chunk.range.len(), prefix_md: chunk.prefix,
+            start_kind: chunk.start.as_str(), word_count }
+    })
 }
 
-struct Prepared { article: Article, chunks: Vec<Chunk>, operations: Vec<(String, String)> }
+struct Prepared { article: Article, ranges: Vec<mdhtml::MdChunkRange>, operations: Vec<(String, String)> }
 
-fn prepare(page: Page, templates: &TemplateRoles, target_words: usize) -> Option<Prepared> {
-    let converted = convert_document(&page.wikitext, templates)?;
-    let operations = audit(&converted.document, templates);
-    let (source, chunks) = mdhtml::document_chunk_ranges_structural(&converted.document, target_words);
-    let title = title_prefix(&page.title);
-    let article = Article { article_id: 0, page_id: page.page_id, revision_id: page.revision_id, title: page.title, timestamp: page.timestamp, md: source,
+fn prepare(page: Page, templates: &TemplateRoles, target_words: Option<usize>) -> Option<Prepared> {
+    let document = convert_document(&page.wikitext, templates)?;
+    let operations = audit(&document, templates);
+    let (converted, ranges) = render_article(document, target_words);
+    let article = Article { article_id: 0, page_id: page.page_id, revision_id: page.revision_id, title: page.title, timestamp: page.timestamp, md: converted.md,
         warnings: converted.warnings };
-    let chunks = chunks.into_iter().enumerate().map(|(chunk_id, chunk)| {
-        let prefix_md = format!("{title}{}", chunk.prefix);
-        let word_count = prefix_md.split_whitespace().count() + article.md[chunk.range.clone()].split_whitespace().count();
-        Chunk { article_id: 0, chunk_id, start_byte: chunk.range.start, byte_len: chunk.range.len(), prefix_md,
-            start_kind: if chunk_id == 0 { "h1".into() } else { chunk.start.as_str() }, word_count }
-    }).collect();
-    Some(Prepared { article, chunks, operations })
+    Some(Prepared { article, ranges, operations })
 }
 
 pub fn stage2(src: impl AsRef<Path>, dest: impl AsRef<Path>, target_words: usize, batch_size: usize) -> Result<usize> {
+    ensure!(target_words > 0 && batch_size > 0, "target_words and batch_size must be positive");
     let input = BufReader::new(File::open(src.as_ref())?);
     let mut tmp = atomic(dest.as_ref())?;
     let mut count = 0;
@@ -396,11 +284,12 @@ pub fn stage2(src: impl AsRef<Path>, dest: impl AsRef<Path>, target_words: usize
 }
 
 fn write_chunks(out: &mut impl Write, articles: Vec<Article>, target_words: usize) -> Result<usize> {
-    let chunks: Vec<_> = articles.par_iter().flat_map_iter(|article| chunks(article, target_words)).collect();
-    for chunk in &chunks {
-        serde_json::to_writer(&mut *out, chunk)?;
-        out.write_all(b"\n")?;
-    }
+    let options = mdhtml::Options { math: mdhtml::MathMode::Dollars, ..Default::default() };
+    let chunks: Vec<_> = articles.par_iter().flat_map_iter(|article| {
+        let ranges = mdhtml::md_chunk_ranges_structural(&article.md, target_words, &options);
+        chunks(article, ranges)
+    }).collect();
+    for chunk in &chunks { write_row(out, chunk)?; }
     Ok(chunks.len())
 }
 
@@ -409,38 +298,55 @@ pub fn dataset(
     xml: impl AsRef<Path>, articles: impl AsRef<Path>, chunks: impl AsRef<Path>, metadata: impl AsRef<Path>, min_bytes: usize, limit: Option<usize>,
     target_words: usize) -> Result<BuildSummary> {
     ensure!(target_words > 0, "target_words must be positive");
-    let templates = TemplateRoles::open(&metadata)?;
-    let mut article_tmp = atomic(articles.as_ref())?;
-    let mut chunk_tmp = atomic(chunks.as_ref())?;
-    let mut chunk_count = 0;
+    let mut tmp = atomic(chunks.as_ref())?;
+    let result = build(xml.as_ref(), articles.as_ref(), metadata.as_ref(), min_bytes, limit, Some((tmp.as_file_mut(), target_words)))?;
+    tmp.persist(chunks.as_ref()).map_err(|error| error.error)?;
+    Ok(result)
+}
+
+fn write_row(out: &mut impl Write, row: &impl Serialize) -> Result<()> {
+    serde_json::to_writer(&mut *out, row)?;
+    out.write_all(b"\n")?;
+    Ok(())
+}
+
+fn build(xml: &Path, dest: &Path, metadata: &Path, min_bytes: usize, limit: Option<usize>, chunk_target: Option<(&mut File, usize)>) -> Result<BuildSummary> {
+    let templates = TemplateRoles::open(metadata)?;
+    let disambiguation = disambiguation_ids(metadata)?;
+    let mut pages = Pages::open(xml)?.filter(|row| match row {
+        Ok(p) => p.namespace == 0 && !p.redirect && !disambiguation.contains(&p.page_id) && p.wikitext.len() >= min_bytes, Err(_) => true
+    });
+    let limit = limit.unwrap_or(usize::MAX);
+    let target_words = chunk_target.as_ref().map(|(_, n)| *n);
+    let mut chunk_out = chunk_target.map(|(file, _)| BufWriter::new(file));
+    let mut out = BufWriter::new(atomic(dest)?);
     let mut page_counts = HashMap::new();
-    let mut next_article_id = 0;
-    let article_count = {
-        let mut article_out = BufWriter::new(article_tmp.as_file_mut());
-        let mut chunk_out = BufWriter::new(chunk_tmp.as_file_mut());
-        let count = process_pages(xml.as_ref(), metadata.as_ref(), min_bytes, limit, 256, |pages, remaining| {
-            let mut prepared: Vec<_> = pages.into_par_iter().filter_map(|page| prepare(page, &templates, target_words)).collect();
-            prepared.truncate(remaining);
-            for item in &mut prepared {
-                item.article.article_id = next_article_id;
-                for chunk in &mut item.chunks { chunk.article_id = next_article_id; }
-                next_article_id += 1;
-                for key in item.operations.drain(..) { *page_counts.entry(key).or_insert(0) += 1; }
-                serde_json::to_writer(&mut article_out, &item.article)?;
-                article_out.write_all(b"\n")?;
-                for chunk in &item.chunks {
-                    serde_json::to_writer(&mut chunk_out, chunk)?;
-                    chunk_out.write_all(b"\n")?;
+    let (mut count, mut chunk_count) = (0, 0);
+    let started = Instant::now();
+    let mut reported = started;
+    while count < limit {
+        let batch = pages.by_ref().take(256).collect::<Result<Vec<_>>>()?;
+        if batch.is_empty() { break; }
+        let prepared: Vec<_> = batch.into_par_iter().filter_map(|page| prepare(page, &templates, target_words)).collect();
+        for mut item in prepared.into_iter().take(limit - count) {
+            item.article.article_id = count as u64;
+            write_row(&mut out, &item.article)?;
+            for key in item.operations { *page_counts.entry(key).or_insert(0) += 1; }
+            if let Some(chunk_out) = &mut chunk_out {
+                for chunk in chunks(&item.article, item.ranges) {
+                    write_row(chunk_out, &chunk)?;
                     chunk_count += 1;
                 }
             }
-            Ok(prepared.len())
-        })?;
-        article_out.flush()?;
-        chunk_out.flush()?;
-        count
-    };
-    article_tmp.persist(articles.as_ref()).map_err(|error| error.error)?;
-    chunk_tmp.persist(chunks.as_ref()).map_err(|error| error.error)?;
-    Ok(summary(article_count, chunk_count, page_counts))
+            count += 1;
+        }
+        if reported.elapsed() >= Duration::from_secs(30) {
+            eprintln!("Processed {count} articles ({:.0}/s)", count as f64 / started.elapsed().as_secs_f64());
+            reported = Instant::now();
+        }
+    }
+    eprintln!("Processed {count} articles in {:.1}s ({:.0}/s)", started.elapsed().as_secs_f64(), count as f64 / started.elapsed().as_secs_f64());
+    if let Some(mut chunks) = chunk_out { chunks.flush()?; }
+    out.into_inner()?.persist(dest).map_err(|error| error.error)?;
+    Ok(summary(count, chunk_count, page_counts))
 }

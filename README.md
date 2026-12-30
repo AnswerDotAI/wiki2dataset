@@ -1,6 +1,6 @@
 # wiki2dataset
 
-The pipeline exposes metadata, article conversion, and chunking as independent Python stages and matching CLI commands. `dataset` writes both outputs in one pass, chunking each cleaned Rust `Document` before serialization; `all` refreshes template metadata first:
+You can run metadata collection, article conversion and chunking as separate Python stages or CLI commands. `dataset` writes both outputs in one pass over the cleaned articles. `all` refreshes template metadata first.
 
 ```bash
 python -m scripts.wiki2dataset articles --xml pages.xml --articles articles.jsonl --metadata enwiki-templates.sqlite
@@ -9,7 +9,9 @@ python -m scripts.wiki2dataset dataset --xml pages.xml --articles articles.jsonl
 python -m scripts.wiki2dataset all --xml pages.xml --articles articles.jsonl --chunks chunks.jsonl --page-props page_props.sql --wiki enwiki
 ```
 
-Stage 1 contains one unchunked `md` record per filtered article. Standalone Stage 2 parses that persisted `md` and chunks it in batches of 128. The combined command avoids that reparse. Chunk records are compact indexes rather than duplicated text: `article_id`, `chunk_id`, UTF-8 `start_byte`/`byte_len`, heading `prefix_md`, `start_kind`, and `word_count`. Parser warnings and Wikimedia provenance remain only in article records. Stage 1 and combined builds return their row counts plus remaining semantic operations, ranked by the number of unique articles containing each operation and name.
+Stage 1 stores each filtered article as GitHub Markdown in the `md` field. Standalone stage 2 parses that text in batches of 128 articles with dollar math enabled. The combined command takes block boundaries directly from the exporter without reparsing the Markdown. Both index the exact UTF-8 bytes stored in `md`. Their chunk boundaries can differ. For example, a table and its caption are a single block during export but can be separate blocks in the stored Markdown.
+
+Each chunk records `article_id`, `chunk_id`, UTF-8 `start_byte` and `byte_len`, heading `prefix_md`, `start_kind`, and `word_count`. Article records alone carry parser warnings and Wikimedia provenance. Stage 1 and combined builds return their row counts plus remaining semantic operations ranked by the number of distinct articles containing each operation and name.
 
 ```python
 def materialize(article, chunk):
@@ -18,7 +20,7 @@ def materialize(article, chunk):
     return chunk["prefix_md"] + body[start:start+chunk["byte_len"]].decode()
 ```
 
-The wikitext importer lives in `mdhtml` and parses directly into its Rust `Document` model. This package applies the full Wikipedia article cleanup to that `Document`, using semantic `mediawiki:*` operations plus template-role metadata, audits the operations that remain, then serializes it once to `md`. The audit therefore distinguishes operations such as `mediawiki:function` and `mediawiki:transclude` without guessing from rendered text; transclusions explicitly classified as `ok` are omitted. There is no intermediate `md`, MDHTML string, or fast5ever DOM in the article hot path. Expansion-dependent fragments that cannot be represented structurally remain inert `{=wikitext}` raw data; complex tables instead degrade to parsed visible text so their recognized content remains cleanable.
+The wikitext importer in `mdhtml` produces a Rust `Document`. This package cleans it using semantic `mediawiki:*` operations and template-role metadata. It audits the remaining operations before writing GitHub Markdown. The audit distinguishes operations such as `mediawiki:function` and `mediawiki:transclude`, excluding transclusions classified as `ok`. Unresolved operations and raw wikitext appear as code. Complex tables that the importer cannot represent structurally become visible text with their recognized content available to cleanup.
 
 The Python API exposes the combined converter and the two dataset stages separately:
 

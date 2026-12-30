@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-from wiki2dataset import WikiConverter, WikiPaths, build_dataset, materialize_chunk
+from wiki2dataset import WikiConverter, WikiPaths, build_chunks, build_dataset, materialize_chunk
 
 
 XML = """<mediawiki xmlns="http://www.mediawiki.org/xml/export-0.11/"><page><title>Example</title><ns>0</ns><id>1</id>
@@ -23,14 +23,19 @@ def _roles(path, rows=()):
 
 def test_full_article_and_chunk_stages(tmp_path):
     xml,roles = tmp_path/"pages.xml",tmp_path/"roles.sqlite"
-    xml.write_text(XML.format(text=("Article prose with enough content to survive cleanup. "*20)))
+    xml.write_text(XML.format(text="An article about a café. "*30 + "\n== History ==\n" + "It opened in 1950. "*15))
     _roles(roles)
-    articles,chunks = tmp_path/"articles.jsonl",tmp_path/"chunks.jsonl"
-    assert build_dataset(xml, articles, chunks, roles) == dict(articles=1, chunks=1, remaining_operations=[])
-    article,chunk = json.loads(articles.read_text()),json.loads(chunks.read_text())
-    assert article["article_id"] == chunk["article_id"] == 0 and article["page_id"] == 1 and article["warnings"] == []
-    assert chunk["chunk_id"] == 0 and chunk["start_kind"] == "h1" and chunk["word_count"] > 100
-    assert materialize_chunk(article, chunk).startswith("# Example") and "md" not in chunk
+    articles,chunks,standalone = tmp_path/"articles.jsonl",tmp_path/"chunks.jsonl",tmp_path/"standalone.jsonl"
+    assert build_dataset(xml, articles, chunks, roles, target_words=100) == dict(articles=1, chunks=2, remaining_operations=[])
+    assert build_chunks(articles, standalone, target_words=100) == 2
+    article = json.loads(articles.read_text())
+    assert article["article_id"] == 0 and article["page_id"] == 1 and article["warnings"] == []
+    split = article["md"].index("## History")
+    for path in chunks,standalone:
+        lead,history = map(json.loads, path.read_text().splitlines())
+        assert lead["article_id"] == 0 and lead["chunk_id"] == 0 and lead["start_kind"] == "h1" and lead["word_count"] > 100
+        assert materialize_chunk(article, lead) == "# Example\n\n" + article["md"][:split] and "md" not in lead
+        assert materialize_chunk(article, history) == "# Example\n\n" + article["md"][split:]
 
 
 def test_wiki_paths_discovers_inputs_and_conventional_outputs(tmp_path):
@@ -52,13 +57,15 @@ def test_b_article_conversion_is_bounded(tmp_path):
     roles = tmp_path/"roles.sqlite"
     _roles(roles)
     md,warnings = WikiConverter(roles).wiki2md((DATA/"B.wiki").read_text())
-    assert md is not None and "**B** is the 2nd" in md
+    assert md is not None and "**B** is the 2nd" in md and "Other websites" not in md
     assert warnings == []
 
 
 def test_operations_are_audited_before_serialization(tmp_path):
     xml,roles = tmp_path/"pages.xml",tmp_path/"roles.sqlite"
-    source = ("Article prose with enough content to survive cleanup. "*20)+r" {{NASA|value}} {{Unknown|value}} {{Unknown|again}} {{#expr:1+1}} {{#tag:ref|Hidden footnote}} {{#tag:math|\mu}} {{#tag:timeline|Timeline data}} {{#tag:timeline|More data}}"
+    source = "* "+"Article prose with enough content to survive cleanup. "*20
+    source += " {{NASA|value}} {{Unknown|café}} {{Unknown|again}} {{#expr:1+1}} {{#tag:ref|Hidden footnote}}"
+    source += r" {{#tag:math|\mu=x|display=block}} {{#tag:timeline|Timeline data}} {{#tag:timeline|More data}}"
     xml.write_text(XML.format(text=source))
     _roles(roles, [("NASA", "ok")])
     articles,chunks = tmp_path/"articles.jsonl",tmp_path/"chunks.jsonl"
@@ -66,5 +73,5 @@ def test_operations_are_audited_before_serialization(tmp_path):
     assert result["remaining_operations"] == [
         dict(op="mediawiki:function", name="tag:timeline", pages=1),
         dict(op="mediawiki:transclude", name="unknown", pages=1)]
-    md = json.loads(articles.read_text())["md"]
-    assert "Hidden footnote" not in md and r"\(\mu\)" in md
+    article = json.loads(articles.read_text())
+    assert "Hidden footnote" not in article["md"] and r"$\displaystyle \mu=x$" in article["md"] and "café" in article["md"]
