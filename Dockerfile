@@ -1,4 +1,4 @@
-FROM rust:1.91-slim-bookworm AS rust
+FROM rust:slim-bookworm AS rust
 
 FROM python:3.13-slim-bookworm AS build
 
